@@ -35,7 +35,6 @@ logger = logging.getLogger(__name__)
 def _pool_initializer():
     """进程池 worker 启动时调用一次，登录 BaoStock"""
     import baostock as bs
-    import atexit
     import logging
     log = logging.getLogger(__name__)
     result = bs.login()
@@ -43,7 +42,6 @@ def _pool_initializer():
         log.debug(f"子进程登录成功 (pid={os.getpid()})")
     else:
         log.error(f"子进程登录失败: {result.error_msg} (pid={os.getpid()})")
-    atexit.register(bs.logout)
 
 
 # ──────────────────────────────────────────────
@@ -252,11 +250,101 @@ def _worker_roe(args):
         return code, []
 
 
+def _worker_pe_percentile(args):
+    """子进程：计算单只股票的 PE 历史分位值"""
+    code, end_date = args
+    import baostock as bs
+    import pandas as pd
+    import datetime
+    log = logging.getLogger(__name__)
+    try:
+        t0 = time.time()
+        # 计算回溯起始日期（安全处理闰年 2月29日）
+        end_dt = datetime.datetime.strptime(end_date, '%Y-%m-%d')
+        target_year = end_dt.year - PE_LOOKBACK_YEARS
+        try:
+            start_dt = end_dt.replace(year=target_year)
+        except ValueError:
+            # 闰年2月29日往前推到非闰年时，回退到2月28日
+            start_dt = end_dt.replace(year=target_year, day=28)
+        start_date = start_dt.strftime('%Y-%m-%d')
+
+        rs = bs.query_history_k_data_plus(
+            code, "date,code,peTTM",
+            start_date=start_date, end_date=end_date,
+            frequency="d", adjustflag="3"
+        )
+        data_list = _safe_fetch(rs, label=f"pe_percentile/{code}")
+        elapsed = time.time() - t0
+        log.debug(f"[pe_percentile] {code} 耗时={elapsed:.2f}s 行数={len(data_list)}")
+
+        if not data_list:
+            return code, None
+
+        # 先检查最近一天的原始 peTTM（排除亏损公司）
+        last_pe_str = data_list[-1][2]
+        try:
+            current_pe = float(last_pe_str) if last_pe_str else 0.0
+        except (ValueError, TypeError):
+            current_pe = 0.0
+        if current_pe <= 0:
+            log.info(f"[pe_percentile] {code} 当前PE<=0({current_pe})，排除")
+            return code, None
+
+        # 过滤空值和非数值，仅保留正数 peTTM 用于构建历史分布
+        valid_pe = []
+        for row in data_list:
+            pe_str = row[2]  # peTTM 是第三个字段
+            if pe_str is None or pe_str == '':
+                continue
+            try:
+                pe_val = float(pe_str)
+            except (ValueError, TypeError):
+                continue
+            if pe_val > 0:
+                valid_pe.append(pe_val)
+
+        # 有效数据不足 30 条
+        if len(valid_pe) < 30:
+            log.info(f"[pe_percentile] {code} 有效数据不足({len(valid_pe)}条)，排除")
+            return code, None
+
+        # 计算百分位：count(history <= current) / len(history)
+        count_le = sum(1 for pe in valid_pe if pe <= current_pe)
+        percentile = count_le / len(valid_pe)
+
+        log.debug(f"[pe_percentile] {code} 当前PE={current_pe:.2f} 分位={percentile:.4f}")
+        return code, percentile
+    except Exception as e:
+        log.error(f"[pe_percentile] {code} 异常: {e}")
+        return code, None
+
+
+def _worker_stop_loss(args):
+    """子进程：计算单只股票的止盈止损"""
+    code, end_date = args
+    import sys, os
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'technical'))
+    log = logging.getLogger(__name__)
+    try:
+        t0 = time.time()
+        from stop_loss_strategy import calculate_stop_loss
+        result = calculate_stop_loss(code, cost_price=None)
+        elapsed = time.time() - t0
+        log.debug(f"[stop_loss] {code} 耗时={elapsed:.2f}s")
+        return code, result
+    except Exception as e:
+        log.error(f"[stop_loss] {code} 异常: {e}")
+        return code, None
+
+
 # ──────────────────────────────────────────────
 # 主类
 # ──────────────────────────────────────────────
 
 MAX_WORKERS = 4  # 并行进程数，过高会触发 BaoStock 服务器连接限制(WinError 10054)
+PE_LOOKBACK_YEARS = 3          # PE 历史回溯年数
+PE_PERCENTILE_THRESHOLD = 0.5  # 分位阈值，低于此值视为低估
 
 
 class stock_picking():
@@ -487,6 +575,96 @@ class stock_picking():
         logger.info(f"ROE 详情: {ROE_results}")
         return passed_codes
 
+    # ── Step 5：PE 历史分位筛选 ─────────────────
+
+    def pe_percentile_filter(self, code_list: list) -> list:
+        logger.info(f"========== Step 5: PE分位筛选 (待计算 {len(code_list)} 支) ==========")
+        if not code_list:
+            logger.info("输入列表为空，跳过PE分位筛选")
+            return []
+
+        args = [(code, self.end_date) for code in code_list]
+        passed_codes = []
+        passed_details = {}
+        excluded_count = 0
+        t0 = time.time()
+
+        executor = ProcessPoolExecutor(max_workers=MAX_WORKERS, initializer=_pool_initializer)
+        try:
+            futures = {executor.submit(_worker_pe_percentile, a): a[0] for a in args}
+            for future in tqdm(as_completed(futures), total=len(code_list), desc="PE分位"):
+                code = futures[future]
+                try:
+                    code, percentile = future.result(timeout=60)
+                    if percentile is not None and percentile < PE_PERCENTILE_THRESHOLD:
+                        passed_codes.append(code)
+                        passed_details[self._get_name(code)] = round(percentile, 4)
+                    else:
+                        excluded_count += 1
+                        if percentile is None:
+                            logger.info(f"[pe_percentile] {code}({self._get_name(code)}) 无法计算分位值，排除")
+                        else:
+                            logger.info(f"[pe_percentile] {code}({self._get_name(code)}) 分位={percentile:.4f} >= {PE_PERCENTILE_THRESHOLD}，排除")
+                except Exception as e:
+                    excluded_count += 1
+                    logger.error(f"[pe_percentile] {code} future 超时或异常: {e}")
+        finally:
+            executor.shutdown(wait=False)
+
+        elapsed = time.time() - t0
+        logger.info(f"PE分位筛选完成: 通过 {len(passed_codes)} 支，排除 {excluded_count} 支，耗时 {elapsed:.2f}s")
+        logger.info(f"PE分位详情: {passed_details}")
+        return passed_codes
+
+    # ── Step 6：止盈止损 ────────────────────────
+
+    def stop_loss_analysis(self, code_list: list) -> list:
+        logger.info(f"========== Step 6: 止盈止损 (待计算 {len(code_list)} 支) ==========")
+        if not code_list:
+            logger.info("输入列表为空，跳过止盈止损计算")
+            return []
+
+        args = [(code, self.end_date) for code in code_list]
+        results = []
+        t0 = time.time()
+
+        executor = ProcessPoolExecutor(max_workers=MAX_WORKERS, initializer=_pool_initializer)
+        try:
+            futures = {executor.submit(_worker_stop_loss, a): a[0] for a in args}
+            for future in tqdm(as_completed(futures), total=len(code_list), desc="止盈止损"):
+                code = futures[future]
+                try:
+                    code, result = future.result(timeout=60)
+                    if result is not None:
+                        # 用主进程的 code_name_map 覆盖名称
+                        result['name'] = self._get_name(code)
+                        results.append(result)
+                    else:
+                        logger.info(f"[stop_loss] {code}({self._get_name(code)}) 数据不足，跳过")
+                except Exception as e:
+                    logger.error(f"[stop_loss] {code} future 超时或异常: {e}")
+        finally:
+            executor.shutdown(wait=False)
+
+        elapsed = time.time() - t0
+        logger.info(f"止盈止损计算完成: {len(results)} 支，耗时 {elapsed:.2f}s")
+
+        # 打印表格
+        if results:
+            print("\n========== 止盈止损建议 ==========")
+            print(f"{'股票':<10} {'参考价':>8} {'止损':>8} {'止盈':>8} {'风险收益比':>10}")
+            print("─" * 50)
+            for r in sorted(results, key=lambda x: x['risk_reward'], reverse=True):
+                if r['risk_reward'] == 0:
+                    rr_str = "需人工判断"
+                else:
+                    rr_str = f"1:{r['risk_reward']:.2f}"
+                print(f"{r['name']:<10} {r['ref_price']:>8.2f} {r['stop_loss']:>8.2f} {r['take_profit']:>8.2f} {rr_str:>10}")
+            print("─" * 50)
+            print()
+
+        return results
+
 
 # ──────────────────────────────────────────────
 # 入口
@@ -500,10 +678,14 @@ if __name__ == '__main__':
         beta_return_code = sp.Beta_results(simple_return_code)
         turn_results_code = sp.get_turn(beta_return_code)
         final_codes = sp.get_3_year_ROE(turn_results_code)
+        pe_codes = sp.pe_percentile_filter(final_codes)
 
-        final_display = {sp._get_name(code): code for code in final_codes}
-        logger.info(f"最终筛选结果 ({len(final_codes)} 支): {final_display}")
+        final_display = {sp._get_name(code): code for code in pe_codes}
+        logger.info(f"最终筛选结果 ({len(pe_codes)} 支): {final_display}")
         print("最终筛选结果: " + str(final_display))
+
+        # Step 6: 对筛选通过的股票计算止盈止损
+        sp.stop_loss_analysis(pe_codes)
     except Exception as e:
         logger.exception(f"运行出错: {e}")
         raise
